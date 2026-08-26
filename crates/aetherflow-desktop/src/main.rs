@@ -2327,7 +2327,9 @@ impl DesktopShell {
                             .when(indicator == SessionSidebarIndicator::Attention, |status| {
                                 status.child(render_session_attention_pip())
                             })
-                            .child(activity),
+                            .when(indicator == SessionSidebarIndicator::None, |status| {
+                                status.child(activity)
+                            }),
                     ),
             )
             .child(
