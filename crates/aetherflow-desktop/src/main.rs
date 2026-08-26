@@ -51,6 +51,7 @@ const CHAT_FONT_SIZE: f32 = 14.;
 const SESSION_ROW_HEIGHT: f32 = 30.;
 const SESSION_ROW_ACTION_HEIGHT: f32 = 22.;
 const SESSION_ROW_ACTION_TOP: f32 = (SESSION_ROW_HEIGHT - SESSION_ROW_ACTION_HEIGHT) / 2.;
+const SESSION_WORKING_INDICATOR_DURATION: Duration = Duration::from_millis(900);
 const WORKSPACE_FOLDER_ANIMATION_DURATION: Duration = Duration::from_millis(160);
 const BOTTOM_FOLLOW_THRESHOLD: f32 = 32.;
 const CONTENT_SHIFT_TIME_CONSTANT: Duration = Duration::from_millis(55);
@@ -207,6 +208,13 @@ enum SessionTurnPhase {
     Settled,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SessionSidebarIndicator {
+    None,
+    Working,
+    Attention,
+}
+
 /// Reconstructed exclusively from replayed and live Session Events.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct SessionRuntimeState {
@@ -335,6 +343,7 @@ struct DesktopShell {
     session_runtime_states: HashMap<SessionId, SessionRuntimeState>,
     session_request_states: HashMap<SessionId, SessionRequestState>,
     session_request_command_ids: HashMap<SessionId, String>,
+    sessions_requiring_attention: HashSet<SessionId>,
     // Outlives dispatch state until a newer matching durable user event or a
     // terminal failure reconciles the optimistic prompt.
     pending_prompt_messages: HashMap<SessionId, PendingUserMessage>,
@@ -436,6 +445,7 @@ impl DesktopShell {
             session_runtime_states: HashMap::new(),
             session_request_states: HashMap::new(),
             session_request_command_ids: HashMap::new(),
+            sessions_requiring_attention: HashSet::new(),
             pending_prompt_messages: HashMap::new(),
             session_followers: HashMap::new(),
             next_follower_generation: 0,
@@ -1272,6 +1282,9 @@ impl DesktopShell {
                     return;
                 }
                 self.loading_conversations.remove(&session_id);
+                if self.selected_session_id == Some(session_id) {
+                    self.sessions_requiring_attention.remove(&session_id);
+                }
                 if attachment_warnings.is_empty() {
                     self.conversation_warnings.remove(&session_id);
                 } else {
@@ -1397,6 +1410,9 @@ impl DesktopShell {
 
     fn apply_session_presentation_event(&mut self, event: &SessionEvent, cx: &mut Context<Self>) {
         let session_id = event.session_id;
+        if session_event_requests_sidebar_attention(self.selected_session_id, event) {
+            self.sessions_requiring_attention.insert(session_id);
+        }
         match &event.payload {
             SessionEventPayload::Stopped { error } => {
                 self.set_session_request_state(session_id, SessionRequestState::Idle);
@@ -2038,6 +2054,9 @@ impl DesktopShell {
             let _ = shell.update(cx, |shell, cx| {
                 match result {
                     Ok(updated) => {
+                        if updated.archived {
+                            shell.sessions_requiring_attention.remove(&updated.id);
+                        }
                         if let Some(session) = shell
                             .sessions
                             .iter_mut()
@@ -2068,6 +2087,12 @@ impl DesktopShell {
         let group = format!("session-row-{}", session.id);
         let title = session_title(&session);
         let activity = relative_time(session.updated_at_ms, current_time_ms());
+        let indicator = session_sidebar_indicator(
+            selected,
+            &self.session_runtime_state(session.id),
+            self.session_request_state(session.id),
+            self.sessions_requiring_attention.contains(&session.id),
+        );
         let archived = session.archived;
 
         div()
@@ -2105,9 +2130,18 @@ impl DesktopShell {
                     .child(
                         div()
                             .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap_2()
                             .text_xs()
                             .text_color(rgb(0x74777a))
                             .group_hover(group.clone(), |style| style.opacity(0.))
+                            .when(indicator == SessionSidebarIndicator::Working, |status| {
+                                status.child(render_session_working_indicator(session.id))
+                            })
+                            .when(indicator == SessionSidebarIndicator::Attention, |status| {
+                                status.child(render_session_attention_pip())
+                            })
                             .child(activity),
                     ),
             )
@@ -3689,6 +3723,73 @@ fn apply_runtime_event(state: &mut SessionRuntimeState, event: &SessionEvent) {
     }
 }
 
+fn session_sidebar_indicator(
+    selected: bool,
+    runtime_state: &SessionRuntimeState,
+    request_state: SessionRequestState,
+    requires_attention: bool,
+) -> SessionSidebarIndicator {
+    if runtime_state.has_active_turn() || request_state != SessionRequestState::Idle {
+        SessionSidebarIndicator::Working
+    } else if !selected && requires_attention {
+        SessionSidebarIndicator::Attention
+    } else {
+        SessionSidebarIndicator::None
+    }
+}
+
+fn session_event_requests_sidebar_attention(
+    selected_session_id: Option<SessionId>,
+    event: &SessionEvent,
+) -> bool {
+    if selected_session_id == Some(event.session_id) {
+        return false;
+    }
+    match &event.payload {
+        SessionEventPayload::Stopped { .. } => true,
+        SessionEventPayload::Pi { message } => matches!(message.event(), PiEvent::AgentSettled),
+    }
+}
+
+fn render_session_working_indicator(session_id: SessionId) -> gpui::AnyElement {
+    div()
+        .size(px(14.))
+        .flex_none()
+        .relative()
+        .with_animation(
+            SharedString::from(format!("session-working-{session_id}")),
+            Animation::new(SESSION_WORKING_INDICATOR_DURATION).repeat(),
+            |indicator, progress| {
+                let dot = |left: f32, index: usize| {
+                    let phase = progress * std::f32::consts::TAU - index as f32 * 1.25;
+                    let opacity = 0.25 + 0.75 * (phase.sin() * 0.5 + 0.5);
+                    div()
+                        .absolute()
+                        .left(px(left))
+                        .top(px(5.5))
+                        .size(px(3.))
+                        .rounded_full()
+                        .bg(rgb(0x8f96d9))
+                        .opacity(opacity)
+                };
+                indicator
+                    .child(dot(0., 0))
+                    .child(dot(5., 1))
+                    .child(dot(10., 2))
+            },
+        )
+        .into_any_element()
+}
+
+fn render_session_attention_pip() -> gpui::AnyElement {
+    div()
+        .size(px(7.))
+        .flex_none()
+        .rounded_full()
+        .bg(rgb(0x8f96ff))
+        .into_any_element()
+}
+
 fn reconcile_replayed_request_state(
     request_state: SessionRequestState,
     turn_phase: SessionTurnPhase,
@@ -4848,6 +4949,74 @@ mod tests {
                 follow_up_queue: vec!["then update docs".to_owned()],
             }
         );
+    }
+
+    #[test]
+    fn sidebar_indicator_prioritizes_work_over_attention() {
+        let active = SessionRuntimeState {
+            turn_phase: SessionTurnPhase::Active,
+            ..SessionRuntimeState::default()
+        };
+
+        assert_eq!(
+            session_sidebar_indicator(false, &active, SessionRequestState::Idle, true),
+            SessionSidebarIndicator::Working
+        );
+        assert_eq!(
+            session_sidebar_indicator(
+                false,
+                &SessionRuntimeState::default(),
+                SessionRequestState::Submitting,
+                false,
+            ),
+            SessionSidebarIndicator::Working
+        );
+    }
+
+    #[test]
+    fn sidebar_attention_is_visible_only_for_an_unselected_idle_session() {
+        let idle = SessionRuntimeState {
+            turn_phase: SessionTurnPhase::Settled,
+            ..SessionRuntimeState::default()
+        };
+
+        assert_eq!(
+            session_sidebar_indicator(false, &idle, SessionRequestState::Idle, true),
+            SessionSidebarIndicator::Attention
+        );
+        assert_eq!(
+            session_sidebar_indicator(true, &idle, SessionRequestState::Idle, true),
+            SessionSidebarIndicator::None
+        );
+    }
+
+    #[test]
+    fn only_background_terminal_events_request_sidebar_attention() {
+        let mut settled = session_event(json!({ "type": "agent_settled" }));
+        let session_id = settled.session_id;
+        let agent_end = session_event(json!({
+            "type": "agent_end",
+            "messages": [],
+            "willRetry": false
+        }));
+        let stopped = SessionEvent {
+            sequence: 2,
+            session_id,
+            agent_id: settled.agent_id,
+            association: settled.association,
+            payload: SessionEventPayload::Stopped { error: None },
+        };
+
+        assert!(session_event_requests_sidebar_attention(None, &settled));
+        assert!(!session_event_requests_sidebar_attention(
+            Some(session_id),
+            &settled
+        ));
+        assert!(!session_event_requests_sidebar_attention(None, &agent_end));
+        assert!(session_event_requests_sidebar_attention(None, &stopped));
+
+        settled.sequence = 3;
+        assert!(session_event_requests_sidebar_attention(None, &settled));
     }
 
     #[test]
