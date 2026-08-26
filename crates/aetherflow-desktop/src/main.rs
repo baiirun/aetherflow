@@ -2296,7 +2296,8 @@ impl DesktopShell {
             .relative()
             .mb_0p5()
             .h(px(SESSION_ROW_HEIGHT))
-            .when(nested, |row| row.pl(px(40.)).pr_3())
+            // Matches the workspace name inset: px_3 + size_4 folder + gap_2.
+            .when(nested, |row| row.pl_9().pr_3())
             .when(!nested, |row| row.px_3())
             .rounded_lg()
             .cursor_pointer()
