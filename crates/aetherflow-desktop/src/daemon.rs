@@ -95,7 +95,7 @@ fn daemon_command(executable: &Path, runtime_path: Option<&OsStr>) -> Command {
     command
 }
 
-fn login_shell_runtime_path() -> Result<Option<OsString>> {
+pub(crate) fn login_shell_runtime_path() -> Result<Option<OsString>> {
     let shell = env::var_os("SHELL")
         .map(PathBuf::from)
         .filter(|shell| shell.is_file())
@@ -109,6 +109,16 @@ fn login_shell_runtime_path() -> Result<Option<OsString>> {
         .map(|shell| runtime_path_from_login_shell(shell, SHELL_PATH_PROBE))
         .transpose()
         .map(Option::flatten)
+}
+
+pub(crate) fn executable_on_path(name: &str, runtime_path: Option<&OsStr>) -> PathBuf {
+    runtime_path
+        .and_then(|path| {
+            env::split_paths(&path)
+                .map(|directory| directory.join(name))
+                .find(|candidate| candidate.is_file())
+        })
+        .unwrap_or_else(|| PathBuf::from(name))
 }
 
 fn runtime_path_from_login_shell(shell: &Path, probe: &str) -> Result<Option<OsString>> {

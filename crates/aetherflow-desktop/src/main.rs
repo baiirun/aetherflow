@@ -1,3 +1,4 @@
+mod composer;
 mod daemon;
 mod preferences;
 mod transcript;
@@ -6,18 +7,21 @@ use aetherflow_pi::{
     AetherflowClient, AetherflowClientOptions, AssistantMessageEvent, CreateSessionOptions,
     DEFAULT_SESSION_DIRECTORY_KEY, DEFAULT_SESSION_EVENT_PAGE_SIZE, DEFAULT_WORKSPACE_CATALOG_KEY,
     PiEvent, RpcResponse, SESSION_DIRECTORY_ACTOR_NAME, SessionDescriptor, SessionEvent,
-    SessionEventPayload, WORKSPACE_CATALOG_ACTOR_NAME, new_session_command_id,
+    SessionEventPayload, WORKSPACE_CATALOG_ACTOR_NAME, discover_skill_commands,
+    new_session_command_id,
 };
 use aetherflow_storage::{DirectoryId, SessionId, Workspace, WorkspaceId};
+use composer::{ComposerCompletionProvider, ComposerSuggestion, index_workspace_files};
 use daemon::{DaemonTarget, ManagedDaemon};
 use gpui::{
     Animation, AnimationExt as _, App, Application, AssetSource, Bounds, Context, Div, Entity,
-    ExternalPaths, HighlightStyle, Hsla, KeyBinding, ObjectFit, PathBuilder, PathPromptOptions,
-    Pixels, ScrollHandle, SharedString, StyledImage as _, StyledText, Subscription, Timer,
-    TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowOptions, canvas, div,
-    ease_out_quint, img, point, prelude::*, px, rgb, rgba, size,
+    ExternalPaths, HighlightStyle, Hsla, KeyBinding, MouseButton, ObjectFit, PathBuilder,
+    PathPromptOptions, Pixels, ScrollHandle, SharedString, StyledImage as _, StyledText,
+    Subscription, Timer, TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds,
+    WindowOptions, canvas, div, ease_out_quint, img, point, prelude::*, px, relative, rgb, rgba,
+    size,
 };
-use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::input::{self, Input, InputEvent, InputState};
 use gpui_component::resizable::{h_resizable, resizable_panel};
 use gpui_component::text::{TextView, TextViewStyle};
 use gpui_component::{Icon, IconName};
@@ -26,9 +30,11 @@ use std::{
     borrow::Cow,
     cmp::Reverse,
     collections::{HashMap, HashSet, VecDeque},
+    ffi::OsString,
     io::Cursor,
     ops::Range,
     path::{Path, PathBuf},
+    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -69,6 +75,7 @@ const MAX_IMAGE_FILE_BYTES: u64 = 25 * 1024 * 1024;
 const MAX_PROCESSED_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_TOTAL_IMAGE_BYTES: usize = 6 * 1024 * 1024;
 const MAX_IMAGE_DIMENSION: u32 = 2_000;
+const MAX_VISIBLE_COMPOSER_COMPLETIONS: usize = 7;
 
 struct DesktopAssets;
 
@@ -333,6 +340,12 @@ struct DesktopShell {
     conversation_warnings: HashMap<SessionId, String>,
     new_session_messages: Vec<ConversationItem>,
     composer: Entity<InputState>,
+    composer_completion: Rc<ComposerCompletionProvider>,
+    composer_suggestions: Vec<ComposerSuggestion>,
+    selected_composer_suggestion: usize,
+    composer_suggestion_request: u64,
+    pi_executable: PathBuf,
+    pi_runtime_path: Option<OsString>,
     workspace_name: Entity<InputState>,
     workspace_modal_open: bool,
     workspace_draft_directories: Vec<PathBuf>,
@@ -382,15 +395,23 @@ impl DesktopShell {
                 Some(format!("Could not load desktop preferences: {error:#}")),
             ),
         };
+        let composer_completion = Rc::new(ComposerCompletionProvider::new());
+        let pi_runtime_path = daemon::login_shell_runtime_path().ok().flatten();
+        let pi_executable = daemon::executable_on_path("pi", pi_runtime_path.as_deref());
         let composer = cx.new(|cx| InputState::new(window, cx).placeholder("Message Aetherflow"));
         let workspace_name = cx.new(|cx| InputState::new(window, cx).placeholder("Workspace name"));
         let input_subscription = cx.subscribe_in(
             &composer,
             window,
-            |shell, _, event: &InputEvent, window, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
-                    shell.submit_prompt(window, cx);
+            |shell, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => shell.refresh_composer_suggestions(cx),
+                InputEvent::PressEnter { .. } => {
+                    if !shell.accept_composer_suggestion(window, cx) {
+                        shell.submit_prompt(window, cx);
+                    }
                 }
+                InputEvent::Blur => shell.clear_composer_suggestions(cx),
+                InputEvent::Focus => shell.refresh_composer_suggestions(cx),
             },
         );
         let workspace_name_subscription = cx.subscribe_in(
@@ -435,6 +456,12 @@ impl DesktopShell {
             conversation_warnings: HashMap::new(),
             new_session_messages: Vec::new(),
             composer,
+            composer_completion,
+            composer_suggestions: Vec::new(),
+            selected_composer_suggestion: 0,
+            composer_suggestion_request: 0,
+            pi_executable,
+            pi_runtime_path,
             workspace_name,
             workspace_modal_open: false,
             workspace_draft_directories: Vec::new(),
@@ -871,6 +898,164 @@ impl DesktopShell {
             .directories
             .iter()
             .find(|directory| directory.id == directory_id)
+    }
+
+    fn composer_root(&self) -> Option<PathBuf> {
+        let (workspace_id, directory_id) = if self.creating_new_session {
+            self.selected_workspace_id.zip(self.creating_directory_id)?
+        } else {
+            self.selected_session().map(session_workspace_ids)?
+        };
+        self.workspace_directory(workspace_id, Some(directory_id))
+            .map(|directory| directory.path.clone())
+    }
+
+    fn sync_composer_completion(&mut self, cx: &mut Context<Self>) {
+        let root = self.composer_root();
+        if !self.composer_completion.set_root(root.clone()) {
+            return;
+        }
+        self.clear_composer_suggestions(cx);
+        let Some(root) = root else {
+            return;
+        };
+        let request_root = root.clone();
+        let pi_executable = self.pi_executable.clone();
+        let pi_runtime_path = self.pi_runtime_path.clone();
+        let request = self.runtime.spawn(async move {
+            let file_root = request_root.clone();
+            let files = tokio::task::spawn_blocking(move || index_workspace_files(&file_root));
+            let commands = discover_skill_commands(pi_executable, &request_root, pi_runtime_path);
+            let (files, commands) = tokio::join!(files, commands);
+            (
+                files.map_err(|error| format!("file indexing task failed: {error}")),
+                commands.map_err(|error| format!("{error:#}")),
+            )
+        });
+        cx.spawn(async move |shell, cx| {
+            let result = request.await;
+            let _ = shell.update(cx, |shell, cx| {
+                if shell.composer_completion.root().as_ref() != Some(&root) {
+                    return;
+                }
+                match result {
+                    Ok((files, commands)) => {
+                        match files {
+                            Ok(files) => shell.composer_completion.set_files(files),
+                            Err(error) => {
+                                eprintln!("Aetherflow could not index composer files: {error}")
+                            }
+                        }
+                        match commands {
+                            Ok(commands) => shell.composer_completion.set_commands(commands),
+                            Err(error) => {
+                                eprintln!("Aetherflow could not discover composer skills: {error}")
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("Aetherflow composer discovery task failed: {error}");
+                    }
+                }
+                shell.refresh_composer_suggestions(cx);
+            });
+        })
+        .detach();
+    }
+
+    fn refresh_composer_suggestions(&mut self, cx: &mut Context<Self>) {
+        self.composer_suggestion_request = self.composer_suggestion_request.wrapping_add(1);
+        let suggestion_request = self.composer_suggestion_request;
+        let composer = self.composer.read(cx);
+        let text = composer.value().to_string();
+        let offset = composer.cursor();
+
+        self.selected_composer_suggestion = 0;
+        self.composer_suggestions.clear();
+        let Some(request) = self.composer_completion.request(text, offset) else {
+            cx.notify();
+            return;
+        };
+        cx.notify();
+        let source_text = request.source_text().to_owned();
+        let source_offset = request.offset();
+        let task = self.runtime.spawn_blocking(move || request.complete());
+        cx.spawn(async move |shell, cx| {
+            let result = task.await;
+            let _ = shell.update(cx, |shell, cx| {
+                if shell.composer_suggestion_request != suggestion_request {
+                    return;
+                }
+                let composer = shell.composer.read(cx);
+                let input_is_current =
+                    composer.value().as_ref() == source_text && composer.cursor() == source_offset;
+                if !input_is_current {
+                    return;
+                }
+                shell.composer_suggestions = result.unwrap_or_default();
+                shell.selected_composer_suggestion = 0;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn clear_composer_suggestions(&mut self, cx: &mut Context<Self>) {
+        self.composer_suggestion_request = self.composer_suggestion_request.wrapping_add(1);
+        if self.composer_suggestions.is_empty() {
+            return;
+        }
+        self.composer_suggestions.clear();
+        self.selected_composer_suggestion = 0;
+        cx.notify();
+    }
+
+    fn move_composer_suggestion(&mut self, direction: isize, cx: &mut Context<Self>) {
+        let count = self.composer_suggestions.len();
+        if count == 0 {
+            cx.propagate();
+            return;
+        }
+        self.selected_composer_suggestion = match direction {
+            -1 => self
+                .selected_composer_suggestion
+                .checked_sub(1)
+                .unwrap_or(count - 1),
+            1 => (self.selected_composer_suggestion + 1) % count,
+            _ => self.selected_composer_suggestion,
+        };
+        cx.notify();
+    }
+
+    fn accept_composer_suggestion(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(suggestion) = self
+            .composer_suggestions
+            .get(self.selected_composer_suggestion)
+            .cloned()
+        else {
+            return false;
+        };
+        let current_text = self.composer.read(cx).value().to_string();
+        let Some(completed) = suggestion.apply(&current_text) else {
+            self.clear_composer_suggestions(cx);
+            return false;
+        };
+        self.composer.update(cx, |input, cx| {
+            input.set_value(completed, window, cx);
+            input.focus(window, cx);
+        });
+        self.clear_composer_suggestions(cx);
+        true
+    }
+
+    fn accept_composer_suggestion_at(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.selected_composer_suggestion = index;
+        self.accept_composer_suggestion(window, cx);
     }
 
     fn open_workspace_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3289,6 +3474,80 @@ impl DesktopShell {
             }))
     }
 
+    fn render_composer_suggestions(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        if self.composer_suggestions.is_empty() {
+            return None;
+        }
+        let visible = composer_suggestion_window(
+            self.composer_suggestions.len(),
+            self.selected_composer_suggestion,
+        );
+        let mut menu = div()
+            .id("composer-completion-menu")
+            .debug_selector(|| "composer-completion-menu".to_owned())
+            .absolute()
+            .left(px(0.))
+            .bottom(relative(1.))
+            .mb_1()
+            .w(px(420.))
+            .max_w_full()
+            .p_1()
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(0x30343a))
+            .bg(rgb(0x111318))
+            .shadow_lg();
+        for index in visible {
+            let suggestion = &self.composer_suggestions[index];
+            let selected = index == self.selected_composer_suggestion;
+            let detail = suggestion.detail.clone();
+            menu = menu.child(
+                div()
+                    .id(("composer-completion", index))
+                    .w_full()
+                    .h(px(28.))
+                    .overflow_hidden()
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .when(selected, |row| row.bg(rgb(0x2d3038)))
+                    .hover(|row| row.bg(rgb(0x252830)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .text_color(rgb(0xe7eaf0))
+                            .child(suggestion.label.clone()),
+                    )
+                    .when_some(detail, |row, detail| {
+                        row.child(
+                            div()
+                                .flex_none()
+                                .min_w_0()
+                                .max_w(px(210.))
+                                .truncate()
+                                .text_sm()
+                                .text_color(rgb(0x8b9098))
+                                .child(detail),
+                        )
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |shell, _, window, cx| {
+                            shell.accept_composer_suggestion_at(index, window, cx);
+                            cx.stop_propagation();
+                        }),
+                    ),
+            );
+        }
+        Some(menu.into_any_element())
+    }
+
     fn render_composer(&self, cx: &mut Context<Self>) -> Div {
         let selected_runtime_state = self
             .selected_session_id
@@ -3369,6 +3628,7 @@ impl DesktopShell {
                     .w_full()
                     .max_w(px(760.))
                     .mx_auto()
+                    .relative()
                     .min_h(px(52.))
                     .p_2()
                     .flex()
@@ -3386,6 +3646,9 @@ impl DesktopShell {
                     }))
                     .when(!self.pending_images.is_empty(), |composer| {
                         composer.child(self.render_pending_images(cx))
+                    })
+                    .when_some(self.render_composer_suggestions(cx), |composer, menu| {
+                        composer.child(menu)
                     })
                     .child(
                         div()
@@ -3419,11 +3682,25 @@ impl DesktopShell {
                         .child(truncate(&error, 180)),
                 )
             })
+            .on_action(cx.listener(|shell, _: &input::MoveUp, _, cx| {
+                shell.move_composer_suggestion(-1, cx);
+            }))
+            .on_action(cx.listener(|shell, _: &input::MoveDown, _, cx| {
+                shell.move_composer_suggestion(1, cx);
+            }))
+            .on_action(cx.listener(|shell, _: &input::Escape, _, cx| {
+                if shell.composer_suggestions.is_empty() {
+                    cx.propagate();
+                } else {
+                    shell.clear_composer_suggestions(cx);
+                }
+            }))
     }
 }
 
 impl Render for DesktopShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_composer_completion(cx);
         div()
             .size_full()
             .relative()
@@ -3445,6 +3722,14 @@ impl Render for DesktopShell {
                 root.child(self.render_workspace_modal(cx))
             })
     }
+}
+
+fn composer_suggestion_window(total: usize, selected: usize) -> Range<usize> {
+    let visible = total.min(MAX_VISIBLE_COMPOSER_COMPLETIONS);
+    let start = selected
+        .saturating_sub(visible / 2)
+        .min(total.saturating_sub(visible));
+    start..start + visible
 }
 
 fn render_workspace_folder_icon(
@@ -5492,6 +5777,14 @@ mod tests {
         cx.simulate_keystrokes("cmd-shift-a");
 
         assert_eq!(dispatch_count.get(), 1);
+    }
+
+    #[test]
+    fn composer_suggestion_window_keeps_keyboard_selection_visible() {
+        assert_eq!(composer_suggestion_window(20, 0), 0..7);
+        assert_eq!(composer_suggestion_window(20, 10), 7..14);
+        assert_eq!(composer_suggestion_window(20, 19), 13..20);
+        assert_eq!(composer_suggestion_window(3, 2), 0..3);
     }
 
     #[test]

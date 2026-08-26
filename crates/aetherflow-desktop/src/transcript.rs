@@ -398,6 +398,11 @@ fn completed_conversation_message(message: &Value) -> Option<ConversationMessage
         .filter(|content| content.get("type").and_then(Value::as_str) == Some("text"))
         .filter_map(|content| content.get("text").and_then(Value::as_str))
         .collect::<String>();
+    if role == ConversationRole::User
+        && let Some(invocation) = collapsed_skill_invocation(&text)
+    {
+        text = invocation;
+    }
     let unavailable_images = content
         .iter()
         .filter(|content| content.get("type").and_then(Value::as_str) == Some("image"))
@@ -430,6 +435,19 @@ fn completed_conversation_message(message: &Value) -> Option<ConversationMessage
     }
 
     Some(ConversationMessage { role, text, images })
+}
+
+fn collapsed_skill_invocation(text: &str) -> Option<String> {
+    let skill = text.strip_prefix("<skill name=\"")?;
+    let name_end = skill.find('"')?;
+    let name = &skill[..name_end];
+    let closing = text.rfind("</skill>")? + "</skill>".len();
+    let arguments = text[closing..].trim();
+    Some(if arguments.is_empty() {
+        format!("/skill:{name}")
+    } else {
+        format!("/skill:{name} {arguments}")
+    })
 }
 
 fn value_string(value: &Value, keys: &[&str]) -> Option<String> {
@@ -514,6 +532,41 @@ mod tests {
                 "message": {
                     "role": "user",
                     "content": [{ "type": "text", "text": "Inspect it" }]
+                }
+            }),
+        );
+
+        apply_conversation_event(&mut items, &event);
+
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0], ConversationItem::Message(user));
+    }
+
+    #[test]
+    fn completed_skill_expansion_keeps_the_short_invocation_in_the_transcript() {
+        let user = ConversationMessage {
+            role: ConversationRole::User,
+            text: "/skill:test review this".to_owned(),
+            images: Vec::new(),
+        };
+        let mut items = vec![
+            ConversationItem::Message(user.clone()),
+            ConversationItem::Message(ConversationMessage {
+                role: ConversationRole::Assistant,
+                text: String::new(),
+                images: Vec::new(),
+            }),
+        ];
+        let event = session_event(
+            1,
+            json!({
+                "type": "message_end",
+                "message": {
+                    "role": "user",
+                    "content": [{
+                        "type": "text",
+                        "text": "<skill name=\"test\" location=\"/tmp/SKILL.md\">\nReferences are relative to /tmp.\n\nInstructions\n</skill>\n\nreview this"
+                    }]
                 }
             }),
         );

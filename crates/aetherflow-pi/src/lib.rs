@@ -1,7 +1,7 @@
 use aetherflow_storage::SessionId;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use std::{path::PathBuf, process::Stdio};
+use std::{ffi::OsString, path::PathBuf, process::Stdio};
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, Command},
@@ -24,8 +24,8 @@ pub use client::{
 
 pub use protocol::{
     AssistantMessageEvent, CompactionReason, ExtensionError, ExtensionUiRequest, NotifyType,
-    PiEvent, PiMessage, QueueMode, RpcResponse, SummarizationRetrySource, ThinkingLevel, ToolCall,
-    WidgetPlacement,
+    PiEvent, PiMessage, QueueMode, RpcResponse, RpcSlashCommand, RpcSlashCommandSource,
+    SummarizationRetrySource, ThinkingLevel, ToolCall, WidgetPlacement,
 };
 pub use session_actor::{
     DEFAULT_SESSION_EVENT_PAGE_SIZE, GetSessionState, MAX_SESSION_EVENT_PAGE_SIZE,
@@ -109,6 +109,10 @@ pub enum RpcCommand {
         id: Option<String>,
         mode: QueueMode,
     },
+    GetCommands {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+    },
 }
 
 impl RpcCommand {
@@ -146,6 +150,12 @@ impl RpcCommand {
         }
     }
 
+    pub fn get_commands(id: impl Into<String>) -> Self {
+        Self::GetCommands {
+            id: Some(id.into()),
+        }
+    }
+
     pub fn set_steering_mode(id: impl Into<String>, mode: QueueMode) -> Self {
         Self::SetSteeringMode {
             id: Some(id.into()),
@@ -159,6 +169,77 @@ impl RpcCommand {
             mode,
         }
     }
+}
+
+/// Discover the skills Pi would load for `cwd` without starting a durable
+/// session or executing project extensions.
+pub async fn discover_skill_commands(
+    executable: impl Into<PathBuf>,
+    cwd: impl Into<PathBuf>,
+    runtime_path: Option<OsString>,
+) -> Result<Vec<RpcSlashCommand>> {
+    let executable = executable.into();
+    let cwd = cwd.into();
+    let mut command = Command::new(&executable);
+    command
+        .arg("--mode")
+        .arg("rpc")
+        .arg("--no-session")
+        .arg("--offline")
+        .arg("--no-extensions")
+        .arg("--no-prompt-templates")
+        .current_dir(&cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    if let Some(runtime_path) = runtime_path {
+        command.env("PATH", runtime_path);
+    }
+
+    let mut child = command.spawn().with_context(|| {
+        format!(
+            "failed to start {} for skill discovery in {}",
+            executable.display(),
+            cwd.display()
+        )
+    })?;
+    let mut stdin = child.stdin.take().context("Pi did not expose stdin")?;
+    let stdout = child.stdout.take().context("Pi did not expose stdout")?;
+    let request_id = "aetherflow-skill-discovery";
+    let mut record = serde_json::to_vec(&RpcCommand::get_commands(request_id))?;
+    record.push(b'\n');
+    stdin.write_all(&record).await?;
+    stdin.flush().await?;
+    drop(stdin);
+
+    let read_commands = async move {
+        let mut stdout = JsonlReader::new(BufReader::new(stdout));
+        while let Some(message) = stdout.next().await? {
+            if let PiEvent::Response(response) = message.event() {
+                match response {
+                    RpcResponse::GetCommands { id, commands }
+                        if id.as_deref() == Some(request_id) =>
+                    {
+                        return Ok(commands
+                            .iter()
+                            .filter(|command| command.source == RpcSlashCommandSource::Skill)
+                            .cloned()
+                            .collect());
+                    }
+                    RpcResponse::Error { id, error, .. } if id.as_deref() == Some(request_id) => {
+                        bail!("Pi skill discovery failed: {error}");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        bail!("Pi closed its RPC stream before returning skill commands")
+    };
+
+    tokio::time::timeout(std::time::Duration::from_secs(10), read_commands)
+        .await
+        .context("Pi skill discovery timed out")?
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -372,6 +453,16 @@ mod tests {
     }
 
     #[test]
+    fn command_matches_pi_get_commands_shape() {
+        let command = RpcCommand::get_commands("commands-1");
+
+        assert_eq!(
+            serde_json::to_value(command).unwrap(),
+            serde_json::json!({"id": "commands-1", "type": "get_commands"})
+        );
+    }
+
+    #[test]
     fn queue_mode_commands_match_pi_shapes() {
         let cases = [
             (
@@ -478,6 +569,54 @@ mod tests {
                 session_directory.display(),
                 session_id
             )
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn skill_discovery_is_ephemeral_and_filters_non_skill_commands() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let directory = tempfile::tempdir().unwrap();
+        let executable = directory.path().join("fake-pi");
+        fs::write(
+            &executable,
+            r#"#!/bin/sh
+read request
+printf '%s\n' "$request" > "$0.request"
+printf '%s\n' "$@" > "$0.args"
+printf '%s\n' "$PATH" > "$0.path"
+printf '%s\n' '{"id":"aetherflow-skill-discovery","type":"response","command":"get_commands","success":true,"data":{"commands":[{"name":"skill:test","description":"Test skill","source":"skill","sourceInfo":{}},{"name":"extension","source":"extension","sourceInfo":{}}]}}'
+"#,
+        )
+        .unwrap();
+        let mut permissions = fs::metadata(&executable).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&executable, permissions).unwrap();
+
+        let runtime_path = std::ffi::OsString::from("/runtime/bin");
+        let commands =
+            discover_skill_commands(&executable, directory.path(), Some(runtime_path.clone()))
+                .await
+                .unwrap();
+
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].name, "skill:test");
+        assert_eq!(
+            fs::read_to_string(executable.with_extension("request"))
+                .unwrap()
+                .trim(),
+            r#"{"type":"get_commands","id":"aetherflow-skill-discovery"}"#
+        );
+        assert_eq!(
+            fs::read_to_string(executable.with_extension("args")).unwrap(),
+            "--mode\nrpc\n--no-session\n--offline\n--no-extensions\n--no-prompt-templates\n"
+        );
+        assert_eq!(
+            fs::read_to_string(executable.with_extension("path"))
+                .unwrap()
+                .trim(),
+            runtime_path
         );
     }
 }
