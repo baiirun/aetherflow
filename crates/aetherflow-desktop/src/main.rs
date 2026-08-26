@@ -845,13 +845,23 @@ impl DesktopShell {
     }
 
     fn start_new_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_new_session_for(None, window, cx);
+    }
+
+    fn start_new_session_for(
+        &mut self,
+        requested_target: Option<(WorkspaceId, DirectoryId)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.creating_new_session && self.new_session_request_state != SessionRequestState::Idle
         {
             return;
         }
-        if let Some((workspace_id, directory_id)) =
-            self.selected_session().map(session_workspace_ids)
-        {
+        if let Some((workspace_id, directory_id)) = new_session_target(
+            requested_target,
+            self.selected_session().map(session_workspace_ids),
+        ) {
             self.selected_workspace_id = Some(workspace_id);
             self.creating_directory_id = Some(directory_id);
         }
@@ -2490,9 +2500,11 @@ impl DesktopShell {
                                     )
                                     .on_click(cx.listener(move |shell, _, window, cx| {
                                         cx.stop_propagation();
-                                        shell.selected_workspace_id = Some(workspace_id);
-                                        shell.creating_directory_id = Some(primary_directory_id);
-                                        shell.start_new_session(window, cx);
+                                        shell.start_new_session_for(
+                                            Some((workspace_id, primary_directory_id)),
+                                            window,
+                                            cx,
+                                        );
                                     })),
                             )
                             .on_click(cx.listener(move |shell, _, _, cx| {
@@ -3882,6 +3894,13 @@ fn session_workspace_ids(session: &SessionDescriptor) -> (WorkspaceId, Directory
 
 fn session_workspace_id(session: &SessionDescriptor) -> WorkspaceId {
     session.workspace.workspace_id
+}
+
+fn new_session_target(
+    requested_target: Option<(WorkspaceId, DirectoryId)>,
+    selected_session_target: Option<(WorkspaceId, DirectoryId)>,
+) -> Option<(WorkspaceId, DirectoryId)> {
+    requested_target.or(selected_session_target)
 }
 
 fn desktop_client_options() -> AetherflowClientOptions {
@@ -5787,6 +5806,21 @@ mod tests {
         assert_eq!(composer_suggestion_window(20, 10), 7..14);
         assert_eq!(composer_suggestion_window(20, 19), 13..20);
         assert_eq!(composer_suggestion_window(3, 2), 0..3);
+    }
+
+    #[test]
+    fn workspace_plus_targets_the_workspace_that_was_clicked() {
+        let requested_target = (WorkspaceId::new(), DirectoryId::new());
+        let selected_session_target = (WorkspaceId::new(), DirectoryId::new());
+
+        assert_eq!(
+            new_session_target(Some(requested_target), Some(selected_session_target)),
+            Some(requested_target)
+        );
+        assert_eq!(
+            new_session_target(None, Some(selected_session_target)),
+            Some(selected_session_target)
+        );
     }
 
     #[test]
