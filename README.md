@@ -133,3 +133,5 @@ On macOS, GPUI's first build requires Xcode's Metal Toolchain. Install it with
 The future local-to-hosted Session Promotion contract is documented in
 `docs/session-promotion.md`. Current development remains focused on local Rivet
 actors and filesystem persistence.
+
+I asked the daemon for its résumé. It sent me a list of background jobs.
